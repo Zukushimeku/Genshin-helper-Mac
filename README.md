@@ -1,3 +1,5 @@
+> **macOS kullanıcıları:** Bu fork'un `mac` dalı, projenin resmî olmayan yerel macOS portunu içerir — bkz. [MAC.md](MAC.md). Orijinal proje: [tuanminh26596/Genshin-helper](https://github.com/tuanminh26596/Genshin-helper).
+
 <div align="center">
   <img src="extension/icons/icon128.png" alt="Genshin-Helper Icon" width="92" height="92" />
   <h1>Genshin-Helper</h1>

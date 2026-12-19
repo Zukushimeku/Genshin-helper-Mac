@@ -1,0 +1,11 @@
+[package]
+name = "gh-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gh-core.workspace = true
+gh-net.workspace = true
+gh-cv.workspace = true
+serde_json.workspace = true

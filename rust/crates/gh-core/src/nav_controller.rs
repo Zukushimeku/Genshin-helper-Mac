@@ -355,6 +355,9 @@ pub fn is_same_floor_for_space(pin: &NavPin, space_key: &SpaceKey) -> bool {
     if pin.map_id != p_map {
         return false;
     }
+    if IGNORE_LAYER.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     !is_floor_mismatch(pin, p_fid, p_ug)
 }
 
@@ -983,12 +986,42 @@ pub fn camera_alignment_score(bearing_deg: f64, view_heading_deg: Option<f64>) -
     0.5 * (1.0 + (PI * frac).cos())
 }
 
+/// macOS portu: true ise oncelik/yon bonuslari yok sayilir, yalnizca en yakin nokta secilir.
+static PURE_NEAREST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// macOS portu: true ise farkli katmandaki (kat/yeralti) noktalar da aday olur.
+static IGNORE_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_pure_nearest(v: bool) {
+    PURE_NEAREST.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// macOS portu: true ise bulunulan katmandaki noktalar, diger katmanlara gore onceliklidir.
+static PREFER_SAME_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PLAYER_LAYER: std::sync::Mutex<Option<(Option<String>, bool)>> = std::sync::Mutex::new(None);
+
+pub fn set_prefer_same_layer(v: bool) {
+    PREFER_SAME_LAYER.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn set_player_layer(floor_id: Option<&str>, is_underground: bool) {
+    if let Ok(mut g) = PLAYER_LAYER.lock() {
+        *g = Some((floor_id.map(str::to_owned), is_underground));
+    }
+}
+
+pub fn set_ignore_layer(v: bool) {
+    IGNORE_LAYER.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn pin_effective_distance(
     pin: &NavPin,
     dist_m: f64,
     bearing_deg: Option<f64>,
     view_heading_deg: Option<f64>,
 ) -> f64 {
+    if PURE_NEAREST.load(std::sync::atomic::Ordering::Relaxed) {
+        return dist_m;
+    }
     let heading_bonus = match (bearing_deg, view_heading_deg) {
         (Some(b), Some(h)) => {
             let align = camera_alignment_score(b, Some(h));
@@ -1207,8 +1240,17 @@ pub fn pin_rank_key(
     view_heading_deg: Option<f64>,
 ) -> PinRankKey {
     let (dist, bearing) = compute_hoyolab_bearing(player_lat, player_lng, pin.lat, pin.lng);
+    let mut eff = pin_effective_distance(pin, dist, Some(bearing), view_heading_deg);
+    if PREFER_SAME_LAYER.load(std::sync::atomic::Ordering::Relaxed)
+        && let Ok(g) = PLAYER_LAYER.lock()
+        && let Some((fid, ug)) = g.as_ref()
+        && is_floor_mismatch(pin, fid.as_deref(), *ug)
+    {
+        // farkli katmandaki nokta, ayni katmandakine gore belirgin sekilde daha "uzak" sayilir
+        eff = eff * 2.5 + 60.0;
+    }
     PinRankKey {
-        eff_dist: pin_effective_distance(pin, dist, Some(bearing), view_heading_deg),
+        eff_dist: eff,
         raw_dist: dist,
         neg_tier: -pin_priority_tier(pin),
         id: pin.id.clone(),

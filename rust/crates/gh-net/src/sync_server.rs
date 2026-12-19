@@ -862,6 +862,73 @@ impl SyncServer {
         broadcast_inner(&self.inner, message, false, true)
     }
 
+    /// macOS portu: oyuncu konumunu sunucunun kendi navigasyon denetleyicisine besler
+    /// (en yakin hedefi secer, rota adimlarini ilerletir).
+    pub fn update_player_position(
+        &self,
+        map_id: i32,
+        lat: f64,
+        lng: f64,
+        floor_id: Option<&str>,
+        is_underground: bool,
+        heading: Option<f64>,
+        floor_name: &str,
+    ) {
+        gh_core::nav_controller::set_player_layer(floor_id, is_underground);
+        let mut nav = self.inner.nav_state.lock().expect("nav_state lock poisoned");
+        nav.controller
+            .advance_route_on_position_on_floor(map_id, lat, lng, floor_id);
+        // compute_guidance, kullanicinin "sonraki hedef" secimini korur (refresh_nearest sifirlardi)
+        let _ = nav.controller.compute_guidance(
+            lat,
+            lng,
+            heading,
+            map_id,
+            floor_id,
+            is_underground,
+            "TRACKING",
+            floor_name,
+        );
+    }
+
+    /// macOS portu: eklentiden gelen (secili kategorilerdeki, toplanmamis) yakin noktalar.
+    pub fn standalone_pins(&self) -> Vec<Value> {
+        let Ok(nav) = self.inner.nav_state.lock() else {
+            return Vec::new();
+        };
+        nav.controller
+            .pins()
+            .into_iter()
+            .filter(|p| !nav.controller.collected_ids.contains(&p.id))
+            .map(|p| {
+                json!({
+                    "lat": p.lat,
+                    "lng": p.lng,
+                    "m": p.map_id,
+                    "f": p.floor_id,
+                    "u": p.is_underground,
+                    "k": p.parent_label_id.or(p.label_id).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// macOS portu: sunucunun kendi navigasyon denetleyicisindeki gecerli hedef.
+    pub fn standalone_active_target(&self) -> Option<Value> {
+        let nav = self.inner.nav_state.lock().ok()?;
+        let p = nav.controller.current_target_peek()?;
+        Some(json!({
+            "id": p.id,
+            "name": p.name,
+            "lat": p.lat,
+            "lng": p.lng,
+            "map_id": p.map_id,
+            "category": p.category,
+            "description": p.description,
+            "image_url": p.image_url,
+        }))
+    }
+
     pub async fn start(&self) -> CoreResult<u16> {
         if self.is_running() {
             return Ok(self.port());
@@ -4933,6 +5000,32 @@ async fn handle_nearby_pins(
     )
 }
 
+/// macOS portu: web haritadan gelen "konumu elle ayarla" istekleri (callbacks olmadan) kuyrukta bekler;
+/// gh-mac ana dongusu bunlari takip motoruna uygular.
+static STANDALONE_MANUAL_LOC: std::sync::Mutex<Vec<Value>> = std::sync::Mutex::new(Vec::new());
+
+pub fn take_standalone_manual_locations() -> Vec<Value> {
+    match STANDALONE_MANUAL_LOC.lock() {
+        Ok(mut q) => std::mem::take(&mut *q),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn standalone_mark_message(pin: &NavPin, action: &str) -> Value {
+    json!({
+        "type": "NAV_MARK_PIN",
+        "action": action,
+        "pin_id": pin.id,
+        "lat": pin.lat,
+        "lng": pin.lng,
+        "map_id": pin.map_id,
+        "floor_id": pin.floor_id,
+        "is_underground": pin.is_underground,
+        "is_route_stop": pin.stop_kind.is_some(),
+        "name": pin.display_name(),
+    })
+}
+
 async fn handle_nav_command(
     State(inner): State<Arc<SyncInner>>,
     headers: HeaderMap,
@@ -5101,6 +5194,11 @@ async fn handle_nav_command(
                 );
             }
         }
+        if let Ok(mut q) = STANDALONE_MANUAL_LOC.lock() {
+            let mut r = req.clone();
+            r.insert("action".to_owned(), Value::String(action_str.clone()));
+            q.push(Value::Object(r));
+        }
         json!({
             "ok": true,
             "action": action_str,
@@ -5113,6 +5211,7 @@ async fn handle_nav_command(
             .map(|v| json_str_trimmed(Some(v)))
             .filter(|s| !s.is_empty());
 
+        let mut pending_mark: Option<Value> = None;
         let (payload, should_push_lan) = {
             let mut nav = inner.nav_state.lock().expect("nav_state lock poisoned");
             match action {
@@ -5162,11 +5261,38 @@ async fn handle_nav_command(
                         NavAction::Blacklist => {
                             nav.controller.blacklist_current().map(NavPin::to_wire_json)
                         }
-                        NavAction::Mark => nav
-                            .controller
-                            .mark_collected(pin_id.as_deref())
-                            .map(NavPin::to_wire_json),
-                        NavAction::Undo => nav.controller.undo().map(NavPin::to_wire_json),
+                        NavAction::Mark => {
+                            let marked_pin = match pin_id.as_deref() {
+                                Some(pid) => nav.controller.get_pin(pid).cloned(),
+                                None => nav.controller.current_target().cloned(),
+                            };
+                            let next = nav
+                                .controller
+                                .mark_collected(pin_id.as_deref())
+                                .map(NavPin::to_wire_json);
+                            if let Some(p) = marked_pin
+                                && nav.controller.collected_ids.contains(&p.id)
+                            {
+                                pending_mark = Some(standalone_mark_message(&p, "mark"));
+                            }
+                            next
+                        }
+                        NavAction::Undo => {
+                            let (act, undone_pin) = match nav.controller.peek_history() {
+                                Some((a, pid)) => {
+                                    let pid = pid.to_owned();
+                                    (Some(a.to_owned()), nav.controller.get_pin(&pid).cloned())
+                                }
+                                None => (None, None),
+                            };
+                            let r = nav.controller.undo().map(NavPin::to_wire_json);
+                            if act.as_deref() == Some("collected")
+                                && let Some(p) = undone_pin
+                            {
+                                pending_mark = Some(standalone_mark_message(&p, "unmark"));
+                            }
+                            r
+                        }
                         NavAction::Refresh => nav
                             .controller
                             .refresh_nearest(None, None, None, None, None)
@@ -5194,6 +5320,9 @@ async fn handle_nav_command(
 
         if should_push_lan {
             push_standalone_lan_snapshot(&inner, true);
+        }
+        if let Some(m) = pending_mark {
+            broadcast_inner(&inner, m, false, false);
         }
         payload
     };

@@ -8,6 +8,7 @@ members = [
     "crates/gh-hud",
     "crates/gh-host",
     "crates/gh-app",
+    "crates/gh-mac",
     "crates/gh-sim",
 ]
 
